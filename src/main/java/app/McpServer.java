@@ -10,17 +10,22 @@ import com.fasterxml.jackson.databind.node.ObjectNode;
 import com.zaxxer.hikari.HikariDataSource;
 import java.io.BufferedReader;
 import java.io.BufferedWriter;
+import java.io.IOException;
 import java.io.InputStreamReader;
 import java.io.OutputStreamWriter;
 import java.io.PrintWriter;
 import java.io.StringWriter;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.InvalidPathException;
+import java.nio.file.Path;
 import java.sql.Connection;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
 
 public final class McpServer {
+	private static final String DOWNLOAD_QUERY = "sql_download_query";
+	private static final String DOWNLOAD_SCOPE = "read:database";
 	private final ObjectMapper mapper = new ObjectMapper();
 	private Config config = Config.defaultConfig();
 	private final SqlService sqlService = new SqlService(mapper, config);
@@ -56,7 +61,7 @@ public final class McpServer {
 		}
 	}
 
-	private Response processNode(JsonNode node) {
+	Response processNode(JsonNode node) {
 		Request request;
 		try {
 			request = mapper.treeToValue(node, Request.class);
@@ -183,6 +188,7 @@ public final class McpServer {
 	private ArrayNode toolDefinitions() {
 		ArrayNode tools = mapper.createArrayNode();
 		tools.add(sqlQueryDefinition());
+		tools.add(sqlDownloadQueryDefinition());
 		tools.add(sqlInspectSchemaDefinition());
 		return tools;
 	}
@@ -213,6 +219,34 @@ public final class McpServer {
 		ObjectNode structuredSchema = buildSqlQueryStructuredSchema();
 		outputSchema.setAll(structuredSchema);
 		tool.putObject("_meta").putObject("ui").put("resourceUri", staticPreviewResourceUri());
+		return tool;
+	}
+
+	private ObjectNode sqlDownloadQueryDefinition() {
+		ObjectNode tool = mapper.createObjectNode();
+		tool.put("name", DOWNLOAD_QUERY);
+		tool.put("description", "Export a SELECT result to a new file under cwd or a configured Polymr file root. "
+			+ "The path extension selects .csv, .json, .xml, .sql, or .xlsx. For .sql, the filename without the extension names the target table.");
+		ObjectNode annotations = tool.putObject("annotations");
+		annotations.put("group", "database");
+		annotations.putArray("scopes").add(DOWNLOAD_SCOPE);
+		annotations.put("intentTemplate", "Export SQL query to {path}");
+		ObjectNode schema = tool.putObject("inputSchema");
+		schema.put("type", "object").put("additionalProperties", false);
+		ObjectNode props = schema.putObject("properties");
+		props.putObject("sql").put("type", "string").put("description", "SELECT statement.");
+		props.set("params", arrayAnySchema("Positional parameters matching '?' placeholders, left-to-right."));
+		props.putObject("max_rows").put("type", "integer").put("minimum", 1).put("maximum", Integer.MAX_VALUE)
+			.put("description", "Optional maximum exported rows, also subject to policy and format limits.");
+		props.putObject("path").put("type", "string").put("minLength", 1).put("description", "New export file path.");
+		schema.putArray("required").add("sql").add("path");
+		ObjectNode result = tool.putObject("outputSchema");
+		result.put("type", "object");
+		ObjectNode fields = result.putObject("properties");
+		fields.putObject("path").put("type", "string");
+		fields.putObject("rowCount").put("type", "integer");
+		fields.putObject("truncated").put("type", "boolean");
+		result.putArray("required").add("path").add("rowCount").add("truncated");
 		return tool;
 	}
 
@@ -255,6 +289,9 @@ public final class McpServer {
 		JsonNode meta = params.get("_meta");
 		JsonNode metaNode = meta == null ? mapper.createObjectNode() : meta;
 		Config.Policy policy = Config.parsePolicy(meta == null ? null : meta.get("policy"));
+		if (DOWNLOAD_QUERY.equals(name)) {
+			return new ToolCallResult(handleDownloadQuery(arguments, metaNode, policy), null);
+		}
 		if ("sql_query".equals(name)) {
 			String sql = readRequiredString(arguments, "sql");
 			Integer maxRows = readOptionalPositiveInt(arguments, "max_rows");
@@ -302,6 +339,50 @@ public final class McpServer {
 			}
 		}
 		return new ToolCallResult(toolError(name, "unknown tool"), null);
+	}
+
+	private ObjectNode handleDownloadQuery(JsonNode arguments, JsonNode meta, Config.Policy policy) throws Exception {
+		try {
+			if (meta.path("preview").asBoolean(false) || meta.path("be.celerex.polymr/preview").asBoolean(false)) {
+				throw new Config.ConfigException("SQL exports do not support preview");
+			}
+			if (arguments == null || !arguments.isObject() || !arguments.path("sql").isTextual()
+					|| !arguments.path("path").isTextual() || arguments.path("path").textValue().isBlank()) {
+				throw new Config.ConfigException("sql and path must be non-empty strings");
+			}
+			String sql = readRequiredString(arguments, "sql");
+			if (sqlService.classifySql(sql) != SqlService.SqlType.SELECT) {
+				throw new Config.ConfigException("SQL exports require a SELECT statement");
+			}
+			var names = arguments.fieldNames();
+			while (names.hasNext()) {
+				String name = names.next();
+				if (!List.of("sql", "path", "params", "max_rows").contains(name)) {
+					throw new Config.ConfigException("Unsupported export argument: " + name);
+				}
+			}
+			JsonNode params = arguments.get("params");
+			if (params != null && !params.isArray()) throw new Config.ConfigException("params must be an array");
+			JsonNode limit = arguments.get("max_rows");
+			if (limit != null && (!limit.isIntegralNumber() || !limit.canConvertToInt() || limit.intValue() < 1)) {
+				throw new Config.ConfigException("max_rows must be a positive integer");
+			}
+			String path = arguments.path("path").textValue();
+			QueryExportDestination destination = QueryExportDestination.resolve(path, Path.of("").toAbsolutePath(),
+				System.getenv("POLYMR_FILE_ROOTS"), mapper);
+			ScopeCheck scopes = checkScopes(DOWNLOAD_SCOPE, meta);
+			if (!scopes.allowed) throw new ScopeRequiredException(scopes.requestedScopes);
+			QueryExportWriter.Summary summary = sqlService.downloadQuery(sql, params, limit == null ? null : limit.intValue(), policy, destination);
+			ObjectNode structured = mapper.createObjectNode().put("path", path)
+				.put("rowCount", summary.rowCount()).put("truncated", summary.truncated());
+			return toolSuccess(DOWNLOAD_QUERY, structured, "Exported", null);
+		}
+		catch (Config.ConfigException | IOException | InvalidPathException failure) {
+			System.err.println("SQL export rejected: " + failure);
+			ObjectNode result = mapper.createObjectNode().put("isError", true);
+			result.putArray("content").addObject().put("type", "text").put("text", failure.getMessage());
+			return result;
+		}
 	}
 
 	private ObjectNode executeByType(SqlService.SqlType sqlType, String sql, JsonNode arguments,
@@ -468,7 +549,7 @@ public final class McpServer {
 	private String buildDisplayMessage(String name, ObjectNode structured, String actionLabel) {
 		if (structured.has("rowCount")) {
 			String label = actionLabel == null ? "Affected" : actionLabel;
-			return label + " " + structured.path("rowCount").asInt() + " row(s)";
+			return label + " " + structured.path("rowCount").asLong() + " row(s)";
 		}
 		if (structured.has("objectCount")) {
 			return "Found " + structured.path("objectCount").asInt() + " object(s)";

@@ -4,6 +4,9 @@ import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ArrayNode;
 import com.fasterxml.jackson.databind.node.ObjectNode;
+import com.microsoft.sqlserver.jdbc.ISQLServerStatement;
+import com.mysql.cj.conf.PropertyKey;
+import com.mysql.cj.jdbc.JdbcConnection;
 import com.zaxxer.hikari.HikariConfig;
 import com.zaxxer.hikari.HikariDataSource;
 import net.schmizz.sshj.SSHClient;
@@ -11,6 +14,7 @@ import net.schmizz.sshj.connection.channel.direct.LocalPortForwarder;
 import net.schmizz.sshj.connection.channel.direct.Parameters;
 import java.io.File;
 import java.io.IOException;
+import java.io.OutputStream;
 import java.net.InetAddress;
 import java.net.InetSocketAddress;
 import java.net.ServerSocket;
@@ -71,6 +75,50 @@ public final class SqlService {
 			applyStatementLimits(stmt, resolved.maxRows + 1, resolved.timeoutMs, null);
 			ResultSet resultSet = stmt.executeQuery();
 			return readResultSet(resultSet, resolved.maxRows, offset, resolved.connectionConfig);
+		}
+	}
+
+	QueryExportWriter.Summary downloadQuery(String sql, JsonNode params, Integer maxRows, Config.Policy policy,
+			QueryExportDestination destination) throws Exception {
+		if (Boolean.FALSE.equals(policy.allowSelect)) {
+			throw new Config.ConfigException("SELECT statements are disabled by policy");
+		}
+		return destination.write(output -> {
+			ResolvedRequest resolved = resolveRequest(null, maxRows, null, policy, false);
+			try (Connection conn = resolved.dataSource.getConnection()) {
+				applyConnectionDefaults(conn, resolved.connectionConfig);
+				return streamQuery(conn, resolved.connectionConfig.driver, sql, params, resolved.maxRows,
+					resolved.timeoutMs, destination, output);
+			}
+		});
+	}
+
+	QueryExportWriter.Summary streamQuery(Connection conn, String driver, String sql, JsonNode params,
+			Integer maxRows, int timeoutMs, QueryExportDestination destination, OutputStream output) throws Exception {
+		String vendor = driver.trim().toLowerCase(Locale.ROOT);
+		conn.setReadOnly(true);
+		if (vendor.equals("postgresql") || vendor.equals("postgres")) {
+			// PostgreSQL JDBC only uses a forward cursor outside autocommit.
+			conn.setAutoCommit(false);
+		}
+		try (PreparedStatement stmt = conn.prepareStatement(sql, ResultSet.TYPE_FORWARD_ONLY, ResultSet.CONCUR_READ_ONLY)) {
+			applyParams(stmt, params);
+			Integer jdbcMaxRows = maxRows == null || maxRows == Integer.MAX_VALUE ? null : maxRows + 1;
+			int fetchSize = config.query.fetchSize == null ? 256 : config.query.fetchSize;
+			if (vendor.equals("mysql") && !conn.unwrap(JdbcConnection.class).getPropertySet()
+					.getBooleanProperty(PropertyKey.useCursorFetch).getValue()) {
+				stmt.setFetchSize(Integer.MIN_VALUE);
+				applyStatementLimits(stmt, jdbcMaxRows, timeoutMs, null);
+			}
+			else {
+				applyStatementLimits(stmt, jdbcMaxRows, timeoutMs, jdbcMaxRows == null ? fetchSize : Math.min(fetchSize, jdbcMaxRows));
+			}
+			if (vendor.equals("sqlserver") || vendor.equals("mssql")) {
+				stmt.unwrap(ISQLServerStatement.class).setResponseBuffering("adaptive");
+			}
+			try (ResultSet rs = stmt.executeQuery()) {
+				return QueryExportWriter.write(destination.extension(), output, rs, maxRows, destination.tableName());
+			}
 		}
 	}
 
@@ -423,15 +471,21 @@ public final class SqlService {
 
 	private ResolvedRequest resolveRequest(String connectionName, Integer maxRows,
 			Integer timeoutMs, Config.Policy policy) throws Config.ConfigException {
+		return resolveRequest(connectionName, maxRows, timeoutMs, policy, true);
+	}
+
+	private ResolvedRequest resolveRequest(String connectionName, Integer maxRows,
+			Integer timeoutMs, Config.Policy policy, boolean interactive) throws Config.ConfigException {
 		String resolvedConnection = resolveConnectionName(connectionName, policy);
 		HikariDataSource dataSource = ensurePool(resolvedConnection);
 		Config.ConnectionConfig connectionConfig = findConnectionConfig(resolvedConnection);
 		if (connectionConfig == null) {
 			throw new Config.ConfigException("connection not found: " + resolvedConnection);
 		}
-		int resolvedMaxRows = maxRows == null ? config.query.maxRows : maxRows;
-		if (policy.maxRows != null) {
-			resolvedMaxRows = Math.min(resolvedMaxRows, policy.maxRows);
+		Integer resolvedMaxRows = maxRows;
+		if (resolvedMaxRows == null && interactive) resolvedMaxRows = config.query.maxRows;
+		if (policy.maxRows != null && (resolvedMaxRows == null || policy.maxRows < resolvedMaxRows)) {
+			resolvedMaxRows = policy.maxRows;
 		}
 		int resolvedTimeout = timeoutMs == null ? config.query.timeoutMs : timeoutMs;
 		if (policy.timeoutMs != null) {
@@ -860,11 +914,11 @@ public final class SqlService {
 		final String connectionName;
 		final HikariDataSource dataSource;
 		final Config.ConnectionConfig connectionConfig;
-		final int maxRows;
+		final Integer maxRows;
 		final int timeoutMs;
 
 		ResolvedRequest(String connectionName, HikariDataSource dataSource, Config.ConnectionConfig connectionConfig,
-				int maxRows, int timeoutMs) {
+				Integer maxRows, int timeoutMs) {
 			this.connectionName = connectionName;
 			this.dataSource = dataSource;
 			this.connectionConfig = connectionConfig;
