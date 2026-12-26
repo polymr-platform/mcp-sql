@@ -55,40 +55,26 @@ class SqlDownloadQueryTest {
 	}
 
 	@Test
-	void usesActualClassifierBeforeScopeAndConnectionResolution() throws Exception {
+	void usesActualClassifierAndSelectPolicyWithoutScopeMetadata() throws Config.ConfigException {
 		String path = ".query-export-" + UUID.randomUUID() + ".csv";
-		for (String sql : List.of("SELECT 1", "VALUES (1)", "/* comment */ WITH a AS MATERIALIZED (SELECT 1) SELECT * FROM a",
+		ObjectNode meta = mapper.createObjectNode();
+		meta.putObject("policy").put("allow_select", false);
+			for (String sql : List.of("SELECT 1", "VALUES (1)", "/* comment */ WITH a AS MATERIALIZED (SELECT 1) SELECT * FROM a",
 				"WITH changed AS (UPDATE items SET active = false RETURNING id) SELECT * FROM changed",
 				"WITH changed AS NOT MATERIALIZED (DELETE FROM items RETURNING id) SELECT * FROM changed",
 				"CREATE TABLE test (id INTEGER)", "CALL test()", "EXPLAIN ANALYZE UPDATE items SET active = false", "SHOW TABLES")) {
 			ObjectNode args = mapper.createObjectNode().put("sql", sql).put("path", path);
-			Response response = call(args, mapper.createObjectNode().put("dynamic_scopes", true));
-			if (sqlService.classifySql(sql) == SqlService.SqlType.SELECT) {
-				assertEquals("missing required scopes", response.error.message, sql);
-				assertEquals("read:database", response.error._meta.path("requested_scopes").get(0).asText());
-			}
-			else {
-				assertSoftError(response, "require a SELECT");
-			}
+			Response response = call(args, meta);
+			assertSoftError(response, sqlService.classifySql(sql) == SqlService.SqlType.SELECT
+				? "disabled by policy" : "require a SELECT");
 		}
-		ObjectNode args = mapper.createObjectNode().put("sql", "SELECT 1").put("path", path);
-		ObjectNode meta = mapper.createObjectNode();
-		meta.putArray("allowed_scopes").add("read:database");
-		meta.putObject("policy").put("allow_select", false);
-		assertSoftError(call(args, meta), "disabled by policy");
-		meta.remove("policy");
-		meta.putArray("denied_scopes").add("read:database");
-		assertEquals("missing required scopes", call(args, meta).error.message);
-		meta.remove("denied_scopes");
-		assertSoftError(call(args, meta), supportsSecureDirectories() ? "connection is required" : "secure directory traversal");
-		assertFalse(Files.exists(Path.of(args.path("path").asText())));
+		assertFalse(Files.exists(Path.of(path)));
 	}
 
 	@Test
 	void rejectsPreviewInvalidFormatOffsetsAndUnavailableDestinationWithoutJdbc() {
 		ObjectNode args = mapper.createObjectNode().put("sql", "SELECT 1").put("path", "never.gz");
 		ObjectNode meta = mapper.createObjectNode();
-		meta.putArray("allowed_scopes").add("read:database");
 		for (String previewKey : List.of("preview", "be.celerex.polymr/preview")) {
 			meta.put(previewKey, true);
 			assertSoftError(call(args, meta), "do not support preview");
@@ -125,7 +111,6 @@ class SqlDownloadQueryTest {
 		Path outside = temp.toRealPath();
 		assumeTrue(!outside.startsWith(cwd));
 		ObjectNode meta = mapper.createObjectNode();
-		meta.putArray("allowed_scopes").add("read:database");
 		ObjectNode args = mapper.createObjectNode().put("sql", "SELECT 1");
 		Path target = outside.resolve("report.csv");
 		for (Path path : List.of(target, cwd.relativize(target))) {
@@ -138,7 +123,7 @@ class SqlDownloadQueryTest {
 	}
 	
 	@Test
-	void configuredRootsAddToProcessCwdWithoutChangingRelativeResolution() throws Exception {
+	void acceptsStaticPageStdioShapeAndKeepsConfiguredRootChecks() throws Exception {
 		assumeTrue(supportsSecureDirectories());
 		Path cwd = Files.createDirectory(temp.resolve("cwd"));
 		Path primary = Files.createDirectory(temp.resolve("primary"));
@@ -159,13 +144,13 @@ class SqlDownloadQueryTest {
 			.directory(cwd.toFile()).redirectOutput(stdout.toFile()).redirectError(stderr.toFile());
 		builder.environment().clear();
 		builder.environment().put("POLYMR_FILE_ROOTS", roots.toString());
-		// No initialize or connection settings: accepted paths stop before JDBC at "connection is required".
+		// Static PAGE calls carry no scope metadata. With no connection settings, accepted paths stop before JDBC.
 		StringBuilder requests = new StringBuilder();
 		for (int i = 0; i < paths.size(); i++) {
 			ObjectNode request = mapper.createObjectNode().put("jsonrpc", "2.0").put("id", i).put("method", "tools/call");
 			ObjectNode params = request.putObject("params").put("name", "sql_download_query");
 			params.putObject("arguments").put("sql", "SELECT 1").put("path", paths.get(i));
-			params.putObject("_meta").putArray("allowed_scopes").add("read:database");
+			params.putObject("_meta");
 			requests.append(mapper.writeValueAsString(request)).append('\n');
 		}
 		Process process = builder.start();
@@ -312,7 +297,7 @@ class SqlDownloadQueryTest {
 	}
 
 	private void assertSoftError(Response response, String message) {
-		assertNull(response.error);
+		assertNull(response.error, () -> response.error.message);
 		assertTrue(response.result.path("isError").asBoolean());
 		assertTrue(response.result.path("content").get(0).path("text").asText().contains(message), response.result.toString());
 	}

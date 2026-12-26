@@ -264,7 +264,7 @@ public final class McpServer {
 		schema.put("additionalProperties", false);
 		ObjectNode props = schema.putObject("properties");
 		props.putObject("schema").put("type", "string").put("description", "Schema filter (single schema)." );
-		props.set("search", arrayStringSchema("Name search terms (exact match unless you include '*' wildcards). Matches any term across tables, views, or procedures."));
+		props.set("search", arrayStringSchema("Case-insensitive unqualified name patterns across tables, views, or procedures. Matches any trimmed term; exact unless it contains '*' or '%', which enable regex-based wildcard matching."));
 		props.putObject("limit").put("type", "integer").put("minimum", 1).put("description", "Maximum objects to return.");
 		props.putObject("offset").put("type", "integer").put("minimum", 0).put("description", "Object offset for pagination.");
 		props.putObject("include_tables").put("type", "boolean").put("description", "Include tables in the results.");
@@ -370,8 +370,6 @@ public final class McpServer {
 			String path = arguments.path("path").textValue();
 			QueryExportDestination destination = QueryExportDestination.resolve(path, Path.of("").toAbsolutePath(),
 				System.getenv("POLYMR_FILE_ROOTS"), mapper);
-			ScopeCheck scopes = checkScopes(DOWNLOAD_SCOPE, meta);
-			if (!scopes.allowed) throw new ScopeRequiredException(scopes.requestedScopes);
 			QueryExportWriter.Summary summary = sqlService.downloadQuery(sql, params, limit == null ? null : limit.intValue(), policy, destination);
 			ObjectNode structured = mapper.createObjectNode().put("path", path)
 				.put("rowCount", summary.rowCount()).put("truncated", summary.truncated());
@@ -814,6 +812,15 @@ public final class McpServer {
 		ObjectNode props = schema.putObject("properties");
 		props.putObject("vendor").put("type", "string");
 		props.putObject("connection").put("type", "string");
+		ObjectNode limits = props.putObject("interactiveSelectLimits").put("type", "object")
+			.put("description", "Interactive SELECT row limits for this runtime and call policy.");
+		ObjectNode limitProps = limits.putObject("properties");
+		limitProps.putObject("defaultRows").put("type", "integer").put("minimum", 1)
+			.put("description", "Effective row limit when sql_query omits max_rows.");
+		limitProps.putObject("policyMaxRows").put("minimum", 1)
+			.put("description", "Policy ceiling for explicit max_rows, or null if no policy ceiling is set.")
+			.putArray("type").add("integer").add("null");
+		limits.putArray("required").add("defaultRows").add("policyMaxRows");
 		props.putObject("objectCount").put("type", "integer");
 		props.putObject("truncated").put("type", "boolean");
 		props.putObject("offset").put("type", "integer");

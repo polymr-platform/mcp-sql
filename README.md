@@ -60,8 +60,11 @@ Export one SELECT result to a new file on the MCP server. The tool uses the same
 
 ### sql_inspect_schema
 
-Inspect schemas, tables, columns, and relationships. Returns the database vendor.
-If `search` is omitted, the tool only lists object names without column details.
+Inspect schemas, tables, columns, and relationships. Column details are opt-in via `include_columns`, independently of `search`.
+
+- `schema` is a JDBC schema pattern. `search` is an optional array of name patterns, matched against unqualified names before pagination. Terms are trimmed, case-insensitive, and ORed. A term without `*` or `%` is exact; either wildcard enables pattern matching, which also interprets most other regex metacharacters.
+- `limit` is a positive object count (default: configured `introspect.limit`, initially 200); `offset` is zero-based (default: 0). Advance by returned `objectCount`, not by the number of objects displayed by the client. `truncated` can also indicate the metadata token budget, so it is not a guarantee of another page.
+- `structuredContent.interactiveSelectLimits` reports `defaultRows` (configured `query.max_rows`, initially 200, lowered by policy if applicable) and `policyMaxRows` (the ceiling for explicit `sql_query.max_rows`, or `null` if there is no policy ceiling). These are for interactive SELECT under the inspection call's runtime and policy, not DML Preview or export defaults. Read them from an existing inspection call with the same runtime and tags as Run.
 
 ## Development
 

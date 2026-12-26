@@ -484,14 +484,19 @@ public final class SqlService {
 		}
 		Integer resolvedMaxRows = maxRows;
 		if (resolvedMaxRows == null && interactive) resolvedMaxRows = config.query.maxRows;
-		if (policy.maxRows != null && (resolvedMaxRows == null || policy.maxRows < resolvedMaxRows)) {
-			resolvedMaxRows = policy.maxRows;
-		}
+		resolvedMaxRows = applyRowPolicy(resolvedMaxRows, policy);
 		int resolvedTimeout = timeoutMs == null ? config.query.timeoutMs : timeoutMs;
 		if (policy.timeoutMs != null) {
 			resolvedTimeout = Math.min(resolvedTimeout, policy.timeoutMs);
 		}
 		return new ResolvedRequest(resolvedConnection, dataSource, connectionConfig, resolvedMaxRows, resolvedTimeout);
+	}
+
+	static Integer applyRowPolicy(Integer maxRows, Config.Policy policy) {
+		if (policy.maxRows != null && (maxRows == null || policy.maxRows < maxRows)) {
+			return policy.maxRows;
+		}
+		return maxRows;
 	}
 
 	private String resolveConnectionName(String connectionName, Config.Policy policy) throws Config.ConfigException {

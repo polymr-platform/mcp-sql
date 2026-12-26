@@ -35,6 +35,9 @@ public final class MetadataService {
 		ObjectNode payload = mapper.createObjectNode();
 		payload.put("vendor", vendor);
 		payload.put("connection", connectionConfig.name);
+		payload.putObject("interactiveSelectLimits")
+			.put("defaultRows", SqlService.applyRowPolicy(config.query.maxRows, policy))
+			.put("policyMaxRows", policy.maxRows);
 		TokenBudget budget = resolveBudget(request, policy);
 		payload.put("tokenBudget", budget.maxTokens);
 		ArrayNode schemasNode = payload.putArray("schemas");
